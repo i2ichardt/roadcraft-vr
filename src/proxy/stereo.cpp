@@ -8,6 +8,8 @@
 #include "mirror.h"
 #include "display_modes.h"
 #include "mp_guard.h"
+#include "research.h"
+#include "sig_scan.h"
 #include "dbg_trace.h"
 #include <MinHook.h>
 #include <atomic>
@@ -66,6 +68,9 @@ struct Settings {
     bool inPlace = true;
     bool earlyEye = true;        // also write the eye pose right after the game's camera update (detail/culling jobs)
     float cullFov = 150.f;
+    bool detailFix = true;       // detail level as in normal play (the eye FOV would make it pick coarser models)
+    float detailScale = 1.f;     // multiplier on that (lower = more detail)
+    int detailKey = VK_F9;       // detail fix on/off (for comparing)
     bool symmetric = true;
     int screenMode = 0;          // 0 auto (menus/loading on a virtual screen), 1 always screen, 2 always stereo
     int screenKey = VK_INSERT;   // cycles auto -> screen -> stereo
@@ -109,6 +114,7 @@ static std::atomic<bool> g_active{false};       // session visible + swapchains 
 static std::atomic<bool> g_enabled{true};       // user toggle
 // Stereo and camera changes allowed: the user toggle, and no multiplayer lobby (mp_guard.h).
 static bool On() { return g_enabled.load() && !mpguard::Blocked(); }
+static std::atomic<bool> g_detailOn{true};
 static std::atomic<bool> g_recenter{true};      // recenter on next pose
 static std::atomic<int64_t> g_predTime{0}, g_period{11111111};
 static std::atomic<uint32_t> g_seq{0};
@@ -148,6 +154,22 @@ struct EyeRecord { uint32_t seq; int eye; XrPosef pose; XrFovf fov; XrFovf eyeFo
 static const int kRing = 32;
 static EyeRecord g_ring[kRing];
 static SRWLOCK g_ringLock = SRWLOCK_INIT;
+// PIP stereo (experiment): the main view renders one eye every frame and the game's PIP view renders the
+// other eye in the same frame. g_ringR holds the PIP eye's records (same seq as the main record); the
+// main derive leaves the other eye's camera in g_pipPend for the PIP derive that follows on the same thread.
+static EyeRecord g_ringR[kRing];
+struct PipPend { bool valid = false; uint32_t seq = 0; int eye = 1; float NW[16], NV[16]; XrFovf fv{}, eyeFov{}; XrPosef pose{}; float fx = 0, fy = 0; };
+static PipPend g_pipPend;
+static thread_local bool t_pipView = false;
+static std::atomic<uint64_t> g_pipDerives{0}, g_pipCopies{0};
+static bool PipStereo() { return research::PipOn(); }
+// F7 (PipFlagKey, test): adds the main view's own feature bits to the PIP view one at a time, to find the one
+// behind the brightness difference between the eyes. Main 0x7F7C013 vs PIP 0x4C50043: main-only bits below.
+static const uint64_t kPipExtraBits[] = {0, 1ull << 14, 1ull << 15, 1ull << 17, 1ull << 20, 1ull << 21, 1ull << 24, 1ull << 25,
+                                         (1ull << 14) | (1ull << 15) | (1ull << 17) | (1ull << 20) | (1ull << 21) | (1ull << 24) | (1ull << 25)};
+static const int kPipExtraN = sizeof(kPipExtraBits) / sizeof(kPipExtraBits[0]);
+static std::atomic<int> g_pipExtra{0};
+static int g_pipFlagKey = 0;
 
 struct MainCam { const void* desc = nullptr; float fov = 0, nearZ = 0, pos[3] = {}; };
 static MainCam g_main;
@@ -433,6 +455,14 @@ static void PollEvents() {
     }
 }
 
+static bool FindRecordR(uint32_t seq, EyeRecord& out) {  // PIP stereo: the PIP eye of frame `seq`
+    bool ok = false;
+    AcquireSRWLockShared(&g_ringLock);
+    const EyeRecord& r = g_ringR[seq % kRing];
+    if (r.seq == seq && seq != 0) { out = r; ok = true; }
+    ReleaseSRWLockShared(&g_ringLock);
+    return ok;
+}
 static bool FindRecord(uint32_t seq, EyeRecord& out) {
     bool ok = false;
     AcquireSRWLockShared(&g_ringLock);
@@ -443,8 +473,8 @@ static bool FindRecord(uint32_t seq, EyeRecord& out) {
 }
 
 // Fills the next image of an OpenXR swapchain: the current backbuffer, the HUD-less scene, or the extracted UI.
-enum CopyKind { kCopyBackbuffer, kCopyScene, kCopyUi };
-static bool CopyToChain(IDXGISwapChain3* sc3, EyeChain& ec, CopyKind kind = kCopyBackbuffer) {
+enum CopyKind { kCopyBackbuffer, kCopyScene, kCopyUi, kCopyExternal };
+static bool CopyToChain(IDXGISwapChain3* sc3, EyeChain& ec, CopyKind kind = kCopyBackbuffer, ID3D12Resource* ext = nullptr) {
     bool done = false;
     UINT bi = sc3->GetCurrentBackBufferIndex();
     ID3D12Resource* bb = nullptr;
@@ -471,6 +501,7 @@ static bool CopyToChain(IDXGISwapChain3* sc3, EyeChain& ec, CopyKind kind = kCop
             ID3D12Resource* src = bb;
             D3D12_RESOURCE_STATES ss = D3D12_RESOURCE_STATE_PRESENT;
             if (kind == kCopyScene) { if (ID3D12Resource* sc = uisep::Scene(nullptr)) { src = sc; ss = D3D12_RESOURCE_STATE_COPY_SOURCE; } }
+            if (kind == kCopyExternal) { src = ext; ss = D3D12_RESOURCE_STATE_RENDER_TARGET; }  // PIP render target (left as a render target)
             D3D12_RESOURCE_BARRIER b[2] = {};
             b[0].Type = b[1].Type = D3D12_RESOURCE_BARRIER_TYPE_TRANSITION;
             b[0].Transition.pResource = src; b[0].Transition.Subresource = D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES;
@@ -865,6 +896,8 @@ void OnPresent(IDXGISwapChain* sc, ID3D12CommandQueue* queue, HWND hwnd) {
             if (SUCCEEDED(sc->QueryInterface(IID_PPV_ARGS(&s3))) && SUCCEEDED(s3->GetBuffer(s3->GetCurrentBackBufferIndex(), IID_PPV_ARGS(&bb)))) {
                 LOGI("Snapshot key: writing images to rcvr\\logs");
                 uisep::Snapshot(X.queue, bb, (g_rcvrDir + L"\\logs").c_str());
+                void* pc[24]; int n = research::PipCandidates(pc, 24);
+                if (n) uisep::SnapshotList(X.queue, (ID3D12Resource* const*)pc, n, D3D12_RESOURCE_STATE_RENDER_TARGET, (g_rcvrDir + L"\\logs").c_str(), L"pip");
             }
             if (bb) bb->Release();
             if (s3) s3->Release();
@@ -891,15 +924,33 @@ void OnPresent(IDXGISwapChain* sc, ID3D12CommandQueue* queue, HWND hwnd) {
         static bool ckWasDown = false;
         bool ck = g_cfg.cullKey && (GetAsyncKeyState(g_cfg.cullKey) & 0x8000) != 0;
         if (ck && !ckWasDown) {
-            static const float kCull[3] = {150.f, 170.f, 130.f};  // default first (long tone)
+            static const float kCull[4] = {150.f, 170.f, 130.f, 0.f};  // default first (long tone); 0 = game's own angle
             int idx = 0;
-            for (int i = 0; i < 3; ++i) if (g_cfg.cullFov == kCull[i]) idx = i;
-            idx = (idx + 1) % 3;
+            for (int i = 0; i < 4; ++i) if (g_cfg.cullFov == kCull[i]) idx = i;
+            idx = (idx + 1) % 4;
             g_cfg.cullFov = kCull[idx];
-            LOGI("Culling FOV set to %.0f deg (End key)", g_cfg.cullFov);
+            if (g_cfg.cullFov > 0.f) LOGI("Culling FOV set to %.0f deg (End key)", g_cfg.cullFov);
+            else LOGI("Culling FOV widening OFF: the game's own angle (End key)");
             BeepCount(idx);
         }
         ckWasDown = ck;
+        static bool pfWasDown = false;
+        bool pf = g_pipFlagKey && (GetAsyncKeyState(g_pipFlagKey) & 0x8000) != 0;
+        if (pf && !pfWasDown) {
+            int i = (g_pipExtra.load() + 1) % kPipExtraN;
+            g_pipExtra = i;
+            LOGI("PIP flag test %d of %d: extra PIP view bits %llX (PIP flag key)", i, kPipExtraN - 1, (unsigned long long)kPipExtraBits[i]);
+            BeepCount(i);
+        }
+        pfWasDown = pf;
+        static bool dkWasDown = false;
+        bool dk = g_cfg.detailFix && g_cfg.detailKey && (GetAsyncKeyState(g_cfg.detailKey) & 0x8000) != 0;
+        if (dk && !dkWasDown) {
+            bool on = !g_detailOn.load(); g_detailOn = on;
+            LOGI("Detail fix %s (detail key)", on ? "ON" : "OFF");
+            BeepCount(on ? 0 : 1);
+        }
+        dkWasDown = dk;
         static bool tkWasDown = false;
         bool tk = g_cfg.traceKey && (GetAsyncKeyState(g_cfg.traceKey) & 0x8000) != 0;
         if (tk && !tkWasDown && !dbgtrace::Active()) {
@@ -1039,7 +1090,23 @@ void OnPresent(IDXGISwapChain* sc, ID3D12CommandQueue* queue, HWND hwnd) {
         if (seq != X.lastSubmittedSeq && FindRecord(seq, rec)) {
             AcquireSRWLockShared(&g_xrLock);   // excludes frame submit / teardown, not other copies
             LARGE_INTEGER c0, c1; QueryPerformanceCounter(&c0);
-            if (X.session && g_swapchainsReady) CopyToEye(sc3, rec.eye, rec, sceneOk);
+            if (X.session && g_swapchainsReady) {
+                CopyToEye(sc3, rec.eye, rec, sceneOk);
+                EyeRecord rr;
+                if (PipStereo() && FindRecordR(seq, rr) && rr.eye != rec.eye) {  // the same frame's other eye from the PIP view
+                    ID3D12Resource* pt = research::PipTarget();
+                    EyeChain& ec = X.eyes[rr.eye];
+                    D3D12_RESOURCE_DESC pd{};
+                    if (pt) pd = pt->GetDesc();
+                    if (pt && pd.Width == ec.w && pd.Height == ec.h) {
+                        if (CopyToChain(sc3, ec, kCopyExternal, pt)) {
+                            ec.seq = rr.seq; ec.pose = rr.pose; ec.fov = rr.fov; ec.eyeFov = rr.eyeFov;
+                            uint64_t n = ++g_pipCopies;
+                            if (n <= 3 || n % 5000 == 0) LOGI("PIP stereo: copied PIP image %llu to the %s eye (seq %u)", (unsigned long long)n, rr.eye ? "right" : "left", rr.seq);
+                        }
+                    } else LIMITED(5, "PIP stereo: PIP image %p (%llux%u) doesn't match the eye image (%ux%u) - not used", (void*)pt, (unsigned long long)pd.Width, pd.Height, ec.w, ec.h);
+                }
+            }
             QueryPerformanceCounter(&c1);
             double cm = Ms(c1.QuadPart - c0.QuadPart); if (cm > g_tm.maxCopy) g_tm.maxCopy = cm;
             ReleaseSRWLockShared(&g_xrLock);
@@ -1356,9 +1423,63 @@ static int RepairInverses(char* rv) {
     return fixed;
 }
 
+// PIP stereo: the PIP view (built by AddPipView from a stack copy of the main camera) gets the other eye's
+// camera that the main derive of this frame left in g_pipPend. Same frustum as the main view.
+static void* PipDerive(void* rv, const char* cd) {
+    PipPend pp = g_pipPend;
+    g_pipPend.valid = false;
+    alignas(16) static thread_local unsigned char local[kCdCopy];
+    if (!SafeRead(cd, local, kCdCopy) && !SafeRead(cd, local, 0x400)) return o_Derive(rv, cd);
+    memcpy(local + kCdWorld, pp.NW, 64);
+    memcpy(local + kCdView, pp.NV, 64);
+    memcpy(local + kCdFovX, &pp.fx, 4);
+    memcpy(local + kCdFovY, &pp.fy, 4);
+    t_eyeFov = &pp.fv;
+    void* r = o_Derive(rv, local);
+    t_eyeFov = nullptr;
+    if (g_cfg.detailFix && g_detailOn.load()) {  // same detail level as the main view
+        float cur = 0.f;
+        const float d2r = 0.01745329f;
+        float tEye = tanf(0.5f * pp.fx * d2r), tGame = tanf(0.5f * g_ip.baseFov[0] * d2r);
+        if (SafeRead((const char*)rv + 0x28, &cur, 4) && cur != 1.f && cur > 0.01f && cur < 50.f &&
+            tEye > 0.01f && g_ip.baseFov[0] > 1.f && g_ip.baseFov[0] <= 120.f)
+            *(float*)((char*)rv + 0x28) = cur * (tGame / tEye) * g_cfg.detailScale;
+    }
+    RepairInverses((char*)rv);
+    EyeRecord rec{pp.seq, pp.eye, pp.pose, pp.fv, pp.eyeFov, {}};
+    SafeRead((const char*)rv + 0x3EC + 48, rec.viewT, 12);
+    AcquireSRWLockExclusive(&g_ringLock);
+    g_ringR[pp.seq % kRing] = rec;
+    ReleaseSRWLockExclusive(&g_ringLock);
+    uint64_t n = ++g_pipDerives;
+    if (n <= 3 || n % 5000 == 0) LOGI("PIP stereo: PIP view %llu got the %s eye (seq %u, FOV %.0fx%.0f)", (unsigned long long)n, pp.eye ? "right" : "left", pp.seq, pp.fx, pp.fy);
+    return r;
+}
+
+// exe+0x17540A0 AddPipView(registry, viewSet, camDesc copy, pipIndex, flags): AddView for one PIP camera.
+static const uint32_t kAddPipViewRva = 0x17540A0;
+static const uint8_t kAddPipViewSig[] = {0x48, 0x89, 0x5C, 0x24, 0x10, 0x55, 0x56, 0x57, 0x48, 0x8D, 0x6C, 0x24, 0xD0,
+                                         0x48, 0x81, 0xEC, 0x30, 0x01, 0x00, 0x00, 0x41, 0x8B, 0xF1};
+using PFN_AddPipView = uint64_t(__fastcall*)(void*, void*, void*, uint32_t, uint64_t);
+static PFN_AddPipView o_AddPipView = nullptr;
+static uint64_t __fastcall Hook_AddPipView(void* reg, void* set, void* cd, uint32_t idx, uint64_t flags) {
+    flags |= kPipExtraBits[g_pipExtra.load()];
+    bool prev = t_pipView;
+    t_pipView = cd != nullptr;   // in this experiment the only PIP is the game's main-camera PIP (flags 0x40)
+    uint64_t r = o_AddPipView(reg, set, cd, idx, flags);
+    t_pipView = prev;
+    return r;
+}
+
 static void* __fastcall Hook_Derive(void* rv, const void* cdv) {
     const char* cd = (const char*)cdv;
-    if (!t_mainView) return o_Derive(rv, cd);
+    if (!t_mainView) {
+        if (t_pipView) {  // only the PIP view's own derive (AddView inside AddPipView)
+            t_pipView = false;
+            if (g_pipPend.valid && g_active && On() && PipStereo()) return PipDerive(rv, cd);
+        }
+        return o_Derive(rv, cd);
+    }
     t_mainView = false;  // exactly one derive per main AddView
     dbgtrace::OnDeriveEnter();
     struct TraceExit { ~TraceExit() { dbgtrace::OnDeriveExit(); } } traceExit;
@@ -1444,6 +1565,8 @@ static void* __fastcall Hook_Derive(void* rv, const void* cdv) {
 
     uint32_t seq = ++g_seq;
     int eye = (int)(seq & 1u) ^ (g_cfg.swapEyes ? 1 : 0);
+    const bool pipSt = PipStereo();
+    if (pipSt) eye = g_cfg.swapEyes ? 1 : 0;   // main view = left eye every frame, the PIP view the right eye
     float Rrel[3][3], prel[3];
     EyeRelative(views[eye].pose, views[eye ^ 1].pose, Rrel, prel);
 
@@ -1474,6 +1597,25 @@ static void* __fastcall Hook_Derive(void* rv, const void* cdv) {
     float fy = 2.f * atanf(fmaxf(tanf(fv.angleUp), tanf(-fv.angleDown))) * 57.29578f;
     memcpy(local + kCdFovX, &fx, 4);
     memcpy(local + kCdFovY, &fy, 4);
+    g_pipPend.valid = false;
+    if (pipSt) {  // the other eye's camera for the PIP view built later in this FrameSetup
+        int e2 = eye ^ 1;
+        float R2[3][3], p2[3], M2[3][3], q[3];
+        EyeRelative(views[e2].pose, views[e2 ^ 1].pose, R2, p2);
+        for (int i = 0; i < 3; ++i)
+            for (int j = 0; j < 3; ++j) M2[i][j] = R2[0][i] * W[0 * 4 + j] + R2[1][i] * W[1 * 4 + j] + R2[2][i] * W[2 * 4 + j];
+        for (int j = 0; j < 3; ++j) q[j] = W[12 + j] + p2[0] * W[0 * 4 + j] + p2[1] * W[1 * 4 + j] + p2[2] * W[2 * 4 + j];
+        PipPend& pp = g_pipPend;
+        float w2[16] = {M2[0][0], M2[0][1], M2[0][2], 0, M2[1][0], M2[1][1], M2[1][2], 0, M2[2][0], M2[2][1], M2[2][2], 0, q[0], q[1], q[2], 1};
+        float v2[16] = {M2[0][0], M2[1][0], M2[2][0], 0, M2[0][1], M2[1][1], M2[2][1], 0, M2[0][2], M2[1][2], M2[2][2], 0, 0, 0, 0, 1};
+        for (int c = 0; c < 3; ++c) v2[12 + c] = -(q[0] * M2[c][0] + q[1] * M2[c][1] + q[2] * M2[c][2]);
+        memcpy(pp.NW, w2, 64); memcpy(pp.NV, v2, 64);
+        pp.fv = g_cfg.symmetric ? fvUsed : views[e2].fov;
+        pp.eyeFov = views[e2].fov; pp.pose = views[e2].pose;
+        pp.fx = 2.f * atanf(fmaxf(tanf(-pp.fv.angleLeft), tanf(pp.fv.angleRight))) * 57.29578f;
+        pp.fy = 2.f * atanf(fmaxf(tanf(pp.fv.angleUp), tanf(-pp.fv.angleDown))) * 57.29578f;
+        pp.seq = seq; pp.eye = e2; pp.valid = true;
+    }
 
     if (g_pairCount < 0) {  // one-time layout discovery with the game's own camera
         alignas(16) static unsigned char scratch[kRvSize];
@@ -1485,6 +1627,22 @@ static void* __fastcall Hook_Derive(void* rv, const void* cdv) {
     t_eyeFov = &fv;
     void* r = o_Derive(rv, local);
     t_eyeFov = nullptr;
+    // Detail level: DeriveRenderView set rv+0x28 = tan(FOV/2) / tan(base FOV/2) with the eye FOV (about 108 deg),
+    // so the game picks models as if everything were ~2.4x farther away than in normal play. Put back the value
+    // the game's own camera FOV gives (what normal play uses), times DetailScale. Left alone when the game's
+    // FOV detail scaling is off (value exactly 1).
+    if (g_cfg.detailFix && g_detailOn.load()) {
+        float cur = 0.f;
+        const float d2r = 0.01745329f;
+        float tEye = tanf(0.5f * fx * d2r), tGame = tanf(0.5f * g_ip.baseFov[0] * d2r);
+        if (SafeRead((const char*)rv + 0x28, &cur, 4) && cur != 1.f && cur > 0.01f && cur < 50.f &&
+            tEye > 0.01f && g_ip.baseFov[0] > 1.f && g_ip.baseFov[0] <= 120.f) {
+            float v = cur * (tGame / tEye) * g_cfg.detailScale;
+            *(float*)((char*)rv + 0x28) = v;
+            static std::atomic<int> rep{0};
+            if (rep++ < 3 || rep % 20000 == 0) LOGI("Detail fix: detail scale %.3f -> %.3f (eye FOV %.0f, game FOV %.0f)", cur, v, fx, g_ip.baseFov[0]);
+        }
+    }
     {
         int fixed = RepairInverses((char*)rv);
         static std::atomic<int> reports{0};
@@ -1691,16 +1849,28 @@ void OnFrameViewsCopied() {
 }
 
 // ------------------------------------------------------------------ init
-static bool HookChecked(uint32_t rva, const uint8_t* sig, size_t n, void* detour, void** orig, const char* name) {
-    uint8_t* t = (uint8_t*)GetModuleHandleW(nullptr) + rva;
-    std::vector<uint8_t> cur(n);
-    if (!SafeRead(t, cur.data(), n) || memcmp(cur.data(), sig, n) != 0) {
-        LOGW("%s signature mismatch at exe+0x%X (different game build?) - stereo disabled", name, rva);
-        return false;
-    }
+// Update-proof lookup (sig_scan.h): known address, then start pattern, then body anchor, then shape check.
+static const sigscan::Func kFDerive{"DeriveRenderView", kDeriveRva, kDeriveSig, sizeof(kDeriveSig),
+    "48 8B C4 48 89 58 08 48 89 70 10 57 48 81 EC C0 00 00 00 0F 10 02", "0F 11 41 44 0F 10 4A 10 0F 29 78 D8", -1, 0x3CF};
+static const sigscan::Func kFProj{"BuildProjection", kProjRva, kProjSig, sizeof(kProjSig),
+    "48 89 5C 24 08 57 48 81 EC 80 00 00 00 F3 0F 10 81 D0 02 00 00", "F3 0F 10 81 D0 02 00 00 48 8B FA", -1, 0x163};
+static const sigscan::Func kFAddView{"AddView", kAddViewRva, kAddViewSig, sizeof(kAddViewSig),
+    "48 89 5C 24 08 48 89 74 24 18 48 89 7C 24 20 48 89 54 24 10 55 41 54 41 55 41 56 41 57 48 8D AC 24 70",
+    "83 BB 08 AC 02 00 40 7D ?? 48 63 83 08 AC 02 00", -1, 0x6BB};   // view count +0x2AC08 vs the 64-view limit
+static const sigscan::Func kFUiProj{"UI marker projection", kUiProjRva, kUiProjSig, sizeof(kUiProjSig),
+    "F3 0F 10 51 50 F3 0F 59 52 04 F3 0F 10 02 F3 0F", "F3 0F 59 4A 08 F3 0F 58 D0 F3 0F 58 49 70 F3 0F 58 D1", 0x18, 0};
+static const sigscan::Func kFCamView{"game camera view update", kCamViewRva, kCamViewSig, sizeof(kCamViewSig),
+    "48 8B C4 48 89 58 08 48 89 70 10 57 48 81 EC 00 01 00 00 0F 29 70 E8 4C", "0F 29 78 D8 48 8D 51 20 44 0F 29 40 C8 4C 8D 44 24 74", -1, 0x1D8};
+static const sigscan::Func kFAddPipView{"PIP view (stereo experiment)", kAddPipViewRva, kAddPipViewSig, sizeof(kAddPipViewSig),
+    "48 89 5C 24 10 55 56 57 48 8D 6C 24 D0 48 81 EC 30 01 00 00 41 8B F1",
+    "48 8B FA 4D 85 C0 0F 85 ?? ?? ?? ?? E8 ?? ?? ?? ?? BB FF FF FF FF", -1, 0x82};
+
+static bool HookChecked(const sigscan::Func& f, void* detour, void** orig) {
+    uint8_t* t = (uint8_t*)sigscan::Find(f);
+    if (!t) { LOGW("%s not found in this game build - stereo disabled", f.name); return false; }
     MH_STATUS s = MH_CreateHook(t, detour, orig);
     if (s == MH_OK) s = MH_EnableHook(t);
-    LOGI("%s hook at exe+0x%X: %s", name, rva, MH_StatusToString(s));
+    LOGI("%s hook at exe+0x%X: %s", f.name, (unsigned)(t - (uint8_t*)GetModuleHandleW(nullptr)), MH_StatusToString(s));
     return s == MH_OK;
 }
 
@@ -1723,6 +1893,9 @@ bool Init(const wchar_t* ini, const wchar_t* rcvrDir) {
     g_cfg.ipdScale = getf(L"IPDScale", 1.f, 0.f, 5.f);
     g_cfg.predictFrames = getf(L"PredictFrames", 2.f, 0.f, 6.f);
     g_cfg.cullFov = getf(L"CullFov", 150.f, 0.f, 170.f);
+    g_cfg.detailFix = GetPrivateProfileIntW(L"VR", L"DetailFix", 1, ini) != 0;
+    g_cfg.detailScale = getf(L"DetailScale", 1.f, 0.25f, 4.f);
+    g_cfg.detailKey = GetPrivateProfileIntW(L"VR", L"DetailKey", VK_F9, ini);
     g_cfg.screenMode = GetPrivateProfileIntW(L"VR", L"ScreenMode", 0, ini);
     if (g_cfg.screenMode < 0 || g_cfg.screenMode > 2) g_cfg.screenMode = 0;
     g_screenModeRt = g_cfg.screenMode;
@@ -1773,9 +1946,9 @@ bool Init(const wchar_t* ini, const wchar_t* rcvrDir) {
         auto* nt = (const IMAGE_NT_HEADERS*)(base + ((const IMAGE_DOS_HEADER*)base)->e_lfanew);
         g_exeLo = (uintptr_t)base; g_exeHi = g_exeLo + nt->OptionalHeader.SizeOfImage;
     }
-    if (!HookChecked(kProjRva, kProjSig, sizeof(kProjSig), (void*)&Hook_Proj, (void**)&o_Proj, "BuildProjection") ||
-        !HookChecked(kDeriveRva, kDeriveSig, sizeof(kDeriveSig), (void*)&Hook_Derive, (void**)&o_Derive, "DeriveRenderView") ||
-        !HookChecked(kAddViewRva, kAddViewSig, sizeof(kAddViewSig), (void*)&Hook_AddView, (void**)&o_AddView, "AddView")) {
+    if (!HookChecked(kFProj, (void*)&Hook_Proj, (void**)&o_Proj) ||
+        !HookChecked(kFDerive, (void*)&Hook_Derive, (void**)&o_Derive) ||
+        !HookChecked(kFAddView, (void*)&Hook_AddView, (void**)&o_AddView)) {
         if (GetEnvironmentVariableW(L"RCVR_XRBENCH", nullptr, 0)) {  // bench only: test the XR present path on testhost
             g_bench = true;
             LOGW("RCVR_XRBENCH: camera hooks unavailable, running the XR present path with synthetic eye records");
@@ -1784,9 +1957,14 @@ bool Init(const wchar_t* ini, const wchar_t* rcvrDir) {
         xrGetInstanceProcAddr_ = nullptr;  // no camera control: never start an XR session
         return false;
     }
-    g_uiProjHooked = HookChecked(kUiProjRva, kUiProjSig, sizeof(kUiProjSig), (void*)&Hook_UiProj, (void**)&o_UiProj, "UI marker projection");
+    g_uiProjHooked = HookChecked(kFUiProj, (void*)&Hook_UiProj, (void**)&o_UiProj);
     if (g_uiProjHooked && g_cfg.earlyEye)
-        HookChecked(kCamViewRva, kCamViewSig, sizeof(kCamViewSig), (void*)&Hook_CamView, (void**)&o_CamView, "game camera view update");
+        HookChecked(kFCamView, (void*)&Hook_CamView, (void**)&o_CamView);
+    if (GetPrivateProfileIntW(L"Research", L"Enabled", 0, ini) && GetPrivateProfileIntW(L"Research", L"PipTestKey", 0, ini))  // PIP stereo experiment
+    {
+        HookChecked(kFAddPipView, (void*)&Hook_AddPipView, (void**)&o_AddPipView);
+        g_pipFlagKey = GetPrivateProfileIntW(L"Research", L"PipFlagKey", 0, ini);
+    }
     if (!g_uiProjHooked && kUiCamImm[g_uiCamMode.load()] & 2) {
         g_uiCamMode = 1;
         LOGW("UI marker projection hook unavailable: camera pose mode 1 (%s) so waypoints stay put", kUiCamName[1]);

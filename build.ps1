@@ -21,7 +21,7 @@ $cpp = "$common /std:c++20"
 $cmds = @(
   "cl $cpp $xrInc `"$root\src\probe\probe.cpp`" /Fo`"$out\\`" /Fe`"$out\rcvr_probe.exe`" /link $xrLib",
   # dxgi.dll proxy (C++ module + MinHook C sources)
-  "cl $cpp /LD $mhInc $xrInc `"$root\src\proxy\proxy.cpp`" `"$root\src\proxy\camera_finder.cpp`" `"$root\src\proxy\stereo.cpp`" `"$root\src\proxy\sl_probe.cpp`" `"$root\src\proxy\ui_sep.cpp`" `"$root\src\proxy\dbg_trace.cpp`" `"$root\src\proxy\display_modes.cpp`" `"$root\src\proxy\mirror.cpp`" `"$root\src\proxy\mp_guard.cpp`" $mhSrc /Fo`"$out\obj_proxy\\`" /Fe`"$out\dxgi.dll`" /link /DEF:`"$root\src\proxy\dxgi.def`" user32.lib",
+  "cl $cpp /LD $mhInc $xrInc `"$root\src\proxy\proxy.cpp`" `"$root\src\proxy\camera_finder.cpp`" `"$root\src\proxy\stereo.cpp`" `"$root\src\proxy\sl_probe.cpp`" `"$root\src\proxy\ui_sep.cpp`" `"$root\src\proxy\dbg_trace.cpp`" `"$root\src\proxy\display_modes.cpp`" `"$root\src\proxy\mirror.cpp`" `"$root\src\proxy\mp_guard.cpp`" `"$root\src\proxy\research.cpp`" `"$root\src\proxy\sig_scan.cpp`" $mhSrc /Fo`"$out\obj_proxy\\`" /Fe`"$out\dxgi.dll`" /link /DEF:`"$root\src\proxy\dxgi.def`" user32.lib",
   "cl $common $mhInc `"$root\src\testhost\testhost.cpp`" $mhSrc /Fo`"$out\obj_test\\`" /Fe`"$out\testhost.exe`""
 )
 foreach ($c in $cmds) {

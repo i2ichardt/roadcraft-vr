@@ -27,6 +27,9 @@ bool RecordUi(ID3D12GraphicsCommandList* cl, ID3D12Resource* backbuffer, ID3D12R
 // Writes PNGs of the backbuffer, HUD-less copy, type-23 copy and extracted UI into `dir` (blocks briefly).
 void Snapshot(ID3D12CommandQueue* queue, ID3D12Resource* backbuffer, const wchar_t* dir);
 
+// Writes PNGs of arbitrary 8-bit RGBA/BGRA textures (prefix_00.png ...), assumed in `state` (blocks briefly).
+void SnapshotList(ID3D12CommandQueue* queue, ID3D12Resource* const* res, int n, D3D12_RESOURCE_STATES state, const wchar_t* dir, const wchar_t* prefix);
+
 void SetThreshold(float t, float gain);
 
 // Capture at tag time only while enabled (XR session running and UiSeparation=1).

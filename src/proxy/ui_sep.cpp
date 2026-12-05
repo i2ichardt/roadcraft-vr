@@ -390,4 +390,20 @@ void Snapshot(ID3D12CommandQueue* q, ID3D12Resource* bb, const wchar_t* dir) {
     }
 }
 
+void SnapshotList(ID3D12CommandQueue* q, ID3D12Resource* const* res, int n, D3D12_RESOURCE_STATES state, const wchar_t* dir, const wchar_t* prefix) {
+    SYSTEMTIME st; GetLocalTime(&st);
+    wchar_t stamp[32]; swprintf_s(stamp, L"%02d%02d%02d", st.wHour, st.wMinute, st.wSecond);
+    for (int i = 0; i < n; ++i) {
+        if (!res[i]) continue;
+        std::vector<uint8_t> px; uint32_t w = 0, h = 0; DXGI_FORMAT f{};
+        if (!Readback(q, res[i], state, px, w, h, f)) { LOGW("Snapshot: readback of %ls %d failed", prefix, i); continue; }
+        bool bgra = IsBgra(f);
+        for (size_t k = 0; k < px.size(); k += 4) { if (bgra) std::swap(px[k], px[k + 2]); px[k + 3] = 255; }
+        wchar_t name[64]; swprintf_s(name, L"_%s_%02d", prefix, i);
+        std::wstring base = std::wstring(dir) + L"\\snap_" + stamp + name;
+        bool ok = WritePng(base + L".png", px.data(), w, h);
+        LOGI("Snapshot: %ls %d (%p) %ux%u (DXGI format %d) -> %ls.png%s", prefix, i, (void*)res[i], w, h, (int)f, base.c_str(), ok ? "" : " (write failed)");
+    }
+}
+
 } // namespace uisep

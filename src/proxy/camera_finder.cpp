@@ -16,7 +16,9 @@
 // Read-only with respect to game memory (debug registers are restored afterwards).
 
 #include "camera_finder.h"
+#include "sig_scan.h"
 #include "stereo.h"
+#include "research.h"
 #include "../common/log.h"
 #include <MinHook.h>
 #include <tlhelp32.h>
@@ -555,6 +557,7 @@ static void ApplyNudge(char* rv, int flag) {
 }
 
 static void* __fastcall Hook_FrameCopy(void* dst, const void* src) {
+    research::OnFrameViews(src);
     void* r = o_FrameCopy(dst, src);
     stereo::OnFrameViewsCopied();
     ++g_copyCalls;
@@ -648,43 +651,49 @@ void Init(const wchar_t* iniPath) {
     const bool diag = GetPrivateProfileIntW(L"VR", L"DiagnosticKeys", 0, iniPath) != 0;
     if (!diag) g_scanKey = g_projScanKey = 0;
     if (!GetPrivateProfileIntW(L"CameraFinder", L"HookSetFov", 1, iniPath)) return;
-    uint8_t* target = (uint8_t*)ExeBase() + kSetFovRva;
-    uint8_t cur[sizeof(kSetFovSig)];
+    static const sigscan::Func fSetFov{"SetFov", kSetFovRva, kSetFovSig, sizeof(kSetFovSig),
+        "48 8B C4 55 53 48 8D 68 A1 48 81 EC F8 00 00 00 0F 29 70 D8 48 8B D9",
+        "0F 2F 35 ?? ?? ?? ?? 76 1C 0F 2F 35 ?? ?? ?? ?? 73 13 F3 0F 11 71 6C", -1, 0xAB};
+    static const sigscan::Func fUploadView{"UploadView", kUploadViewRva, kUploadViewSig, sizeof(kUploadViewSig),
+        "48 89 5C 24 08 57 48 83 EC 50 45 0F B6 C0 4C 8D 99 C4 07 00 00 48 8B D9",
+        "4C 8D 91 44 07 00 00 41 8B C0", -1, 0xD3};
+    static const sigscan::Func fFrameCopy{"FrameCopy", kFrameCopyRva, kFrameCopySig, sizeof(kFrameCopySig),
+        "41 B8 20 AF 02 00 E9 ?? ?? ?? ?? CC", nullptr, 0, 0};   // leaf: a 0x2AF20-byte copy, then a jump
+    const uintptr_t exe = (uintptr_t)ExeBase();
+    uint8_t* target = (uint8_t*)sigscan::Find(fSetFov);
     MH_STATUS s = MH_UNKNOWN;
-    if (!SafeRead(target, cur, sizeof(cur)) || memcmp(cur, kSetFovSig, sizeof(cur)) != 0) {
-        LOGW("SetFov signature mismatch at exe+0x%X (different game build?) - SetFov hook skipped", kSetFovRva);
+    if (!target) {
+        LOGW("SetFov not found in this game build - SetFov hook skipped");
     } else {
         s = MH_CreateHook(target, (void*)&Hook_SetFov, (void**)&o_SetFov);
         if (s == MH_OK) s = MH_EnableHook(target);
-        LOGI("SetFov observation hook at exe+0x%X: %s", kSetFovRva, MH_StatusToString(s));
+        LOGI("SetFov observation hook at exe+0x%X: %s", (unsigned)((uintptr_t)target - exe), MH_StatusToString(s));
     }
 
-    uint8_t* uv = (uint8_t*)ExeBase() + kUploadViewRva;
-    uint8_t cur2[sizeof(kUploadViewSig)];
-    if (!SafeRead(uv, cur2, sizeof(cur2)) || memcmp(cur2, kUploadViewSig, sizeof(cur2)) != 0) {
-        LOGW("UploadView signature mismatch at exe+0x%X - view probe unavailable (F9 falls back to projection scan)", kUploadViewRva);
+    uint8_t* uv = (uint8_t*)sigscan::Find(fUploadView);
+    if (!uv) {
+        LOGW("UploadView not found in this game build - view probe unavailable (F9 falls back to projection scan)");
         return;
     }
     s = MH_CreateHook(uv, (void*)&Hook_UploadView, (void**)&o_UploadView);
     if (s == MH_OK) s = MH_EnableHook(uv);
     g_viewHook = (s == MH_OK);
-    LOGI("UploadView observation hook at exe+0x%X: %s", kUploadViewRva, MH_StatusToString(s));
+    LOGI("UploadView observation hook at exe+0x%X: %s", (unsigned)((uintptr_t)uv - exe), MH_StatusToString(s));
 
     g_nudgeKey = diag ? GetPrivateProfileIntW(L"CameraFinder", L"NudgeKey", VK_F7, iniPath) : 0;
     wchar_t nb[32];
     GetPrivateProfileStringW(L"CameraFinder", L"NudgeMeters", L"0.5", nb, 32, iniPath);
     g_nudgeMeters = (float)_wtof(nb);
     if (!(g_nudgeMeters > -2.f && g_nudgeMeters < 2.f)) g_nudgeMeters = 0.5f;
-    uint8_t* fc = (uint8_t*)ExeBase() + kFrameCopyRva;
-    uint8_t cur3[sizeof(kFrameCopySig)];
-    if (!SafeRead(fc, cur3, sizeof(cur3)) || memcmp(cur3, kFrameCopySig, sizeof(cur3)) != 0) {
-        LOGW("FrameCopy signature mismatch at exe+0x%X - staging watch and nudge test unavailable", kFrameCopyRva);
+    uint8_t* fc = (uint8_t*)sigscan::Find(fFrameCopy);
+    if (!fc) {
+        LOGW("FrameCopy not found in this game build - staging watch and nudge test unavailable");
         return;
     }
     s = MH_CreateHook(fc, (void*)&Hook_FrameCopy, (void**)&o_FrameCopy);
     if (s == MH_OK) s = MH_EnableHook(fc);
     g_copyHook = (s == MH_OK);
-    LOGI("FrameCopy hook at exe+0x%X: %s (nudge key %d, %.2f m)", kFrameCopyRva, MH_StatusToString(s), g_nudgeKey, g_nudgeMeters);
+    LOGI("FrameCopy hook at exe+0x%X: %s (nudge key %d, %.2f m)", (unsigned)((uintptr_t)fc - exe), MH_StatusToString(s), g_nudgeKey, g_nudgeMeters);
 }
 
 void OnFrame(HWND, UINT w, UINT h) {

@@ -31,6 +31,7 @@
 #include "sl_probe.h"
 #include "display_modes.h"
 #include "mp_guard.h"
+#include "research.h"
 
 #pragma comment(lib, "d3d11.lib")
 
@@ -236,6 +237,8 @@ static void OnPresent(IDXGISwapChain* sc, void* caller) {
     }
     uint64_t n = ++g_game.frames;
     camfind::OnFrame(g_game.hwnd, g_game.width, g_game.height);
+    research::OnQueue(g_lastD3D12Queue.load());
+    research::OnFrame();
     if (g_stereo) stereo::OnPresent(sc, g_lastD3D12Queue.load(), g_game.hwnd);
     LARGE_INTEGER now, freq;
     QueryPerformanceCounter(&now); QueryPerformanceFrequency(&freq);
@@ -377,6 +380,7 @@ static DWORD WINAPI InitThread(void*) {
     bool ok = InstallHooks();
     LOGI(ok ? "[OK] DXGI hooks active" : "[FAIL] DXGI hooks not installed - game unaffected");
     if (ok) mpguard::Init(ini.c_str());
+    if (ok) research::Init(ini.c_str(), (dir + L"\\rcvr\\logs\\research.log").c_str());
     if (ok) dispmodes::Init(ini.c_str());
     if (ok && GetPrivateProfileIntW(L"CameraFinder", L"Enabled", 1, ini.c_str())) {
         camfind::Init(ini.c_str());
