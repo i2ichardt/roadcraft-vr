@@ -1,0 +1,15 @@
+# build output and release packaging
+build/
+release/RoadCraftVR-*/
+release/*.zip
+# test logs, snapshots and traces (contain machine-specific and personal data)
+docs/logs_*
+*.log
+*.png
+*.csv
+# nested repo metadata / editor files
+third_party/minhook/.git/
+third_party/minhook/build/
+.vs/
+__pycache__/
+dist/dxgi.dll
