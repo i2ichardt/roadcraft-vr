@@ -203,7 +203,9 @@ Lost the mod folder? Download the zip again and run its `Uninstall.bat`, or dele
 The mod doesn't change any game file or touch your saves. Uninstalling puts the folder back exactly as it was.
 
 **Can I use it in multiplayer?**
-No. It's for single-player only. If the game starts or joins a multiplayer session (lobby), the mod switches its VR changes off by itself, and the headset shows the normal flat game on the floating screen. It turns back on when you leave the session. It doesn't read or change any online or network data.
+Not by default. It's made for single-player. If the game starts or joins a multiplayer session (lobby), the mod switches its VR changes off by itself, and the headset shows the normal flat game on the floating screen. It turns back on when you leave the session. It doesn't read or change any online or network data.
+
+If you want VR in multiplayer anyway, set `MultiplayerGuard=0` in `rcvr.ini`. That is at your own risk: it hasn't been tested with other players, and VR shows a wider view than players on a flat screen get.
 
 **Does it work with gamepads and steering wheels?**
 Yes. Use whatever you normally play with.

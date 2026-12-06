@@ -48,7 +48,7 @@ static void TryHook() {
 
 void Init(const wchar_t* ini) {
     g_wanted = GetPrivateProfileIntW(L"VR", L"MultiplayerGuard", 1, ini) != 0;
-    if (!g_wanted) { LOGW("Multiplayer guard switched off in rcvr.ini (MultiplayerGuard=0) - use the mod in single-player only"); return; }
+    if (!g_wanted) { LOGW("Multiplayer guard switched off in rcvr.ini (MultiplayerGuard=0) - VR stays on in multiplayer lobbies (untested, at your own risk)"); return; }
     TryHook();
 }
 
